@@ -67,8 +67,18 @@ defmodule Quokka.Config do
   ]
 
   def set(formatter_opts) do
-    :persistent_term.get(@key)
-    :ok
+    quokka_config = formatter_opts[:quokka] || []
+
+    has_custom_styles =
+      Keyword.has_key?(quokka_config, :custom_styles) and
+        not Enum.empty?(quokka_config[:custom_styles] || [])
+
+    if has_custom_styles do
+      set!(formatter_opts)
+    else
+      :persistent_term.get(@key)
+      :ok
+    end
   rescue
     ArgumentError -> set!(formatter_opts)
   end
@@ -124,6 +134,8 @@ defmodule Quokka.Config do
           exclusions
       end
 
+    custom_styles = validate_custom_styles(quokka_config[:custom_styles] || [])
+
     :persistent_term.put(
       @key,
       # quokka:sort
@@ -133,6 +145,7 @@ defmodule Quokka.Config do
         autosort_schema_order: autosort_schema_order,
         block_pipe_exclude: credo_opts[:block_pipe_exclude] || [],
         block_pipe_flag: credo_opts[:block_pipe_flag] || false,
+        custom_styles: custom_styles,
         directories_excluded: Map.get(quokka_config[:files] || %{}, :excluded, []),
         directories_included: Map.get(quokka_config[:files] || %{}, :included, []),
         elixir_version: parse_elixir_version(),
@@ -176,15 +189,41 @@ defmodule Quokka.Config do
           []
 
         only_styles() == [] ->
-          Map.values(@styles_by_atom)
+          Map.values(@styles_by_atom) ++ get(:custom_styles)
 
         true ->
-          Enum.map(only_styles(), &@styles_by_atom[&1])
-          |> Enum.reject(&is_nil/1)
+          # Handle custom_styles in only list
+          {built_in_only, custom_only} = split_only_styles(only_styles())
+
+          built_in_styles =
+            Enum.map(built_in_only, &@styles_by_atom[&1])
+            |> Enum.reject(&is_nil/1)
+
+          # Get custom styles from both config and only list
+          config_custom_styles = get(:custom_styles)
+          all_custom_styles = config_custom_styles ++ custom_only
+
+          built_in_styles ++ all_custom_styles
       end
 
     styles_to_exclude = Enum.map(exclude_styles(), &@styles_by_atom[&1])
     Enum.filter(styles_to_apply, fn style -> !Enum.member?(styles_to_exclude, style) end)
+  end
+
+  defp split_only_styles(only_styles) do
+    {built_in, custom_styles} =
+      Enum.split_with(only_styles, fn
+        {custom_styles, _} when custom_styles == :custom_styles -> false
+        _ -> true
+      end)
+
+    custom_styles_list =
+      Enum.flat_map(custom_styles, fn
+        {custom_styles, styles} when custom_styles == :custom_styles and is_list(styles) -> styles
+        _ -> []
+      end)
+
+    {built_in, custom_styles_list}
   end
 
   def only_styles() do
@@ -383,6 +422,62 @@ defmodule Quokka.Config do
 
       _ ->
         System.version()
+    end
+  end
+
+  defp validate_custom_styles(custom_styles) when is_list(custom_styles) do
+    Enum.map(custom_styles, fn
+      module when is_atom(module) ->
+        validate_custom_style(module)
+
+      other ->
+        raise ArgumentError, "Custom style must be a module, got: #{inspect(other)}"
+    end)
+  end
+
+  defp validate_custom_styles(other) do
+    raise ArgumentError, "custom_styles must be a list of modules, got: #{inspect(other)}"
+  end
+
+  defp validate_custom_style(module) do
+    case Code.ensure_loaded(module) do
+      {:module, ^module} ->
+        if function_exported?(module, :run, 2) do
+          module
+        else
+          raise ArgumentError,
+                "Custom style module #{module} must implement the Quokka.Style behavior (missing run/2 function)"
+        end
+
+      {:error, :nofile} ->
+        # Try to provide more helpful error information
+        module_path = module |> Module.split() |> Enum.join("/") |> String.downcase()
+
+        possible_paths = [
+          "lib/#{module_path}.ex",
+          "apps/*/lib/#{module_path}.ex",
+          "lib/#{module_path}.exs"
+        ]
+
+        raise ArgumentError, """
+        Custom style module #{module} could not be loaded.
+
+        This usually means:
+        1. The module file doesn't exist
+        2. The module hasn't been compiled yet
+        3. The module path is incorrect
+
+        Expected file locations:
+        #{Enum.map(possible_paths, &"  - #{&1}") |> Enum.join("\n")}
+
+        Make sure:
+        - The module file exists and is properly named
+        - The module has been compiled (try running `mix compile`)
+        - The module path in your .formatter.exs matches the actual file location
+        """
+
+      {:error, reason} ->
+        raise ArgumentError, "Custom style module #{module} could not be loaded: #{reason}"
     end
   end
 end
